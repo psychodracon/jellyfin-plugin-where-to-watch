@@ -24,22 +24,26 @@ on:
         options: [revision, patch, minor, major]
         default: revision
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: write
-    concurrency:
-      group: ci-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      contents: read
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
     steps:
       - name: Setup / Publish check
         id: ci
         uses: psychodracon/github-workflows/.github/actions/publish-check@v1
 
       - name: Setup / Checkout repository
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ steps.ci.outputs.ref }}
@@ -64,7 +68,6 @@ jobs:
           node-version-file: .nvmrc
 
       - name: Release / Package
-        id: package
         if: steps.ci.outputs.publish == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -74,20 +77,50 @@ jobs:
           mkdir -p dist
           zip -j "$zip" publish/Jellyfin.Plugin.WhereToWatch.dll
           VERSION="$VERSION" TAG="v${VERSION}" REPO="$GITHUB_REPOSITORY" ZIP="$zip" node scripts/update-manifest.js
-          echo "zip=${zip}" >> "$GITHUB_OUTPUT"
+
+      - name: Release / Stash
+        if: steps.ci.outputs.publish == 'true'
+        uses: psychodracon/github-workflows/.github/actions/release-stash@v1
+        with:
+          files: dist manifest.json
+
+  release:
+    name: Release
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Setup / Checkout built commit
+        uses: psychodracon/github-workflows/.github/actions/release-checkout@v1
+        with:
+          commit: ${{ needs.build.outputs.commit }}
+
+      - name: Setup / Version
+        id: version
+        uses: psychodracon/github-workflows/.github/actions/version@v1
+        with:
+          type: msbuild
+          paths: Directory.Build.props
+          bump: ${{ inputs.version_bump || 'revision' }}
+
+      - name: Release / Unstash
+        uses: psychodracon/github-workflows/.github/actions/release-unstash@v1
+        with:
+          files: dist manifest.json
 
       - name: Repo / Commit and tag version
         id: release
-        if: steps.ci.outputs.publish == 'true'
         uses: psychodracon/github-workflows/.github/actions/git-release@v1
         with:
           version: ${{ steps.version.outputs.version }}
           files: ${{ steps.version.outputs.files }} manifest.json
 
       - name: Release / GitHub release
-        if: steps.ci.outputs.publish == 'true' && steps.release.outputs.released == 'true'
+        if: steps.release.outputs.released == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          ZIP: ${{ steps.package.outputs.zip }}
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v${VERSION}" "$ZIP" --title "Where to Watch ${VERSION}" --generate-notes --verify-tag
+        run: gh release create "v${VERSION}" "dist/where-to-watch_${VERSION}.zip" --title "Where to Watch ${VERSION}" --generate-notes --verify-tag
